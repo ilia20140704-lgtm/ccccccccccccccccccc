@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Каменный Раннер: Джунгли</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #0a1510; font-family: 'Segoe UI', system-ui, sans-serif; touch-action: none; -webkit-tap-highlight-color: transparent; }
+    canvas { display: block; width: 100%; height: 100%; }
+    
+    /* HUD */
+    #hud { position: fixed; top: 12px; left: 0; width: 100%; display: flex; justify-content: space-between; padding: 0 20px; pointer-events: none; z-index: 10; }
+    .hud-box { background: rgba(0,0,0,0.45); backdrop-filter: blur(4px); color: #e8f5e9; padding: 8px 14px; border-radius: 12px; font-size: 14px; font-weight: 600; border: 1px solid rgba(255,255,255,0.15); box-shadow: 0 2px 8px rgba(0,0,0,0.3); }
+    .hud-box span { color: #a5d6a7; font-variant-numeric: tabular-nums; }
+
+    /* Game Over Overlay */
+    #overlay {
+      position: fixed; inset: 0; background: rgba(10,20,15,0.85); backdrop-filter: blur(6px);
+      display: none; justify-content: center; align-items: center; flex-direction: column;
+      z-index: 20; opacity: 0; transition: opacity 0.3s;
+    }
+    #overlay.visible { display: flex; opacity: 1; }
+    #overlay h1 { color: #ff6b6b; font-size: clamp(24px, 5vmin, 40px); margin-bottom: 12px; text-shadow: 0 2px 8px rgba(0,0,0,0.5); }
+    #overlay p { color: #c8e6c9; font-size: clamp(16px, 3vmin, 22px); margin: 6px 0; }
+    #overlay p strong { color: #fff; font-weight: 700; }
+    #restartBtn {
+      margin-top: 24px; padding: 12px 28px; font-size: 16px; font-weight: 600;
+      background: linear-gradient(135deg, #4caf50, #2e7d32); color: #fff; border: none;
+      border-radius: 16px; cursor: pointer; box-shadow: 0 4px 12px rgba(0,0,0,0.3);
+      transition: transform 0.15s, box-shadow 0.15s;
+    }
+    #restartBtn:hover { transform: translateY(-2px); box-shadow: 0 6px 16px rgba(0,0,0,0.4); }
+    #restartBtn:active { transform: translateY(0); }
+    .hint { margin-top: 16px; color: #81c784; font-size: 13px; opacity: 0.8; }
+  </style>
+</head>
+<body>
+
+<canvas id="gameCanvas"></canvas>
+
+<div id="hud">
+  <div class="hud-box">Дистанция: <span id="scoreVal">0</span> м</div>
+  <div class="hud-box">Лучший результат: <span id="bestVal">0</span> м</div>
+</div>
+
+<div id="overlay">
+  <h1>Игра окончена</h1>
+  <p>Твой результат: <strong id="finalScore">0</strong> м</p>
+  <p>Лучший результат: <strong id="finalBest">0</strong> м</p>
+  <button id="restartBtn">Давай ещё</button>
+  <div class="hint">Пробел или тап по экрану — прыжок</div>
+</div>
+
+<script>
+// ==========================================
+// 1. НАСТРОЙКИ ИГРЫ (Параметры)
+// ==========================================
+const CONFIG = {
+  // --- Параметры прыжка ---
+  JUMP_FORCE: -14.5,       // Начальная вертикальная скорость прыжка
+  GRAVITY: 0.75,           // Сила притяжения (чем больше, тем быстрее падает)
+  GROUND_OFFSET: 90,       // Отступ земли от низа экрана
+
+  // --- Параметры скорости игры ---
+  BASE_SPEED: 5,           // Базовая скорость прокрутки
+  SPEED_GROWTH: 0.0003,    // Прирост скорости за каждый метр дистанции
+  MAX_SPEED: 12,           // Максимальная скорость игры
+
+  // --- Генерация препятствий ---
+  OBSTACLE_MIN_GAP: 450,   // Минимальное расстояние между препятствиями
+  OBSTACLE_MAX_GAP: 1100,  // Максимальное расстояние между препятствиями
+  
+  // --- Слои параллакса ---
+  PARALLAX_LAYERS: [
+    { speedFactor: 0.25, color: '#1b3a28', count: 6, type: 'mountains' }, // Дальний
+    { speedFactor: 0.55, color: '#2d5a3d', count: 8, type: 'trees' },     // Средний
+    { speedFactor: 1.0,  color: '#4a8c5c', count: 10, type: 'grass' }     // Ближний (трава)
+  ]
+};
+
+// Ключ для localStorage (сохранение/загрузка лучшего результата)
+const BEST_SCORE_KEY = 'jungle_rock_best_v1';
+
+// ==========================================
+// 2. СОСТОЯНИЕ ИГРЫ
+// ==========================================
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+let W, H, groundY;
+
+let state = {
+  running: false,
+  gameOver: false,
+  score: 0,
+  bestScore: 0,
+  speed: CONFIG.BASE_SPEED,
+  distanceTraveled: 0,
+  
+  rock: { x: 0, y: 0, r: 18, vy: 0, angle: 0, isJumping: false },
+  obstacles: [],
+  layers: [], // { x, w, h, type } для каждого слоя
+  lastObstacleX: 0,
+  nextSpawnDist: 0
+};
+
+let animId = null;
+let lastTime = 0;
+
+// Элементы UI
+const scoreEl = document.getElementById('scoreVal');
+const bestEl = document.getElementById('bestVal');
+const finalScoreEl = document.getElementById('finalScore');
+const finalBestEl = document.getElementById('finalBest');
+const overlay = document.getElementById('overlay');
+const restartBtn = document.getElementById('restartBtn');
+
+// ==========================================
+// 3. ИНИЦИАЛИЗАЦИЯ
+// ==========================================
+function init() {
+  resize();
+  window.addEventListener('resize', resize);
+  
+  // Загрузка лучшего результата
+  state.bestScore = parseInt(localStorage.getItem(BEST_SCORE_KEY), 10) || 0;
+  updateHUD();
+  
+  setupInput();
+  resetGame();
+}
+
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+  groundY = H - CONFIG.GROUND_OFFSET;
+  
+  // Пересчет позиции камня при ресайзе
+  if (state.rock) {
+    state.rock.x = W * 0.22;
+    if (!state.rock.isJumping) state.rock.y = groundY - state.rock.r;
+  }
+  
+  if (state.layers.length === 0) initLayers();
+}
+
+function initLayers() {
+  state.layers = CONFIG.PARALLAX_LAYERS.map(cfg => {
+    const items = [];
+    const totalWidth = W * 2;
+    for (let i = 0; i < cfg.count; i++) {
+      items.push({
+        x: Math.random() * totalWidth,
+        w: 60 + Math.random() * 100,
+        h: cfg.type === 'mountains' ? 80 + Math.random() * 120 : 
+           cfg.type === 'trees' ? 40 + Math.random() * 60 : 15 + Math.random() * 25,
+        type: cfg.type,
+        color: cfg.color,
+        speedFactor: cfg.speedFactor
+      });
+    }
+    return items;
+  });
+}
+
+function setupInput() {
+  // Клавиатура
+  document.addEventListener('keydown', e => {
+    if (e.code === 'Space' || e.code === 'ArrowUp') {
+      e.preventDefault();
+      tryJump();
+    }
+  });
+  
+  // Тач/Клик по канвасу
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    tryJump();
+  });
+  
+  // Кнопка рестарта
+  restartBtn.addEventListener('click', e => {
+    e.stopPropagation();
+    resetGame();
+  });
+}
+
+// ==========================================
+// 4. ЛОГИКА ПРЫЖКА
+// ==========================================
+function tryJump() {
+  if (!state.running || state.gameOver || state.rock.isJumping) return;
+  state.rock.vy = CONFIG.JUMP_FORCE;
+  state.rock.isJumping = true;
+}
+
+// ==========================================
+// 5. ГЕНЕРАЦИЯ ПРЕПЯТСТВИЙ
+// ==========================================
+function spawnObstacle() {
+  const types = ['log', 'pillar', 'bush'];
+  const type = types[Math.floor(Math.random() * types.length)];
+  
+  let w, h;
+  if (type === 'log') { w = 35 + Math.random() * 30; h = 18 + Math.random() * 12; }
+  else if (type === 'pillar') { w = 14 + Math.random() * 10; h = 45 + Math.random() * 35; }
+  else { w = 30 + Math.random() * 35; h = 28 + Math.random() * 20; } // bush
+  
+  state.obstacles.push({
+    x: W + 20,
+    y: groundY - h,
+    w, h, type,
+    passed: false
+  });
+}
+
+// ==========================================
+// 6. ОБНОВЛЕНИЕ СОСТОЯНИЯ
+// ==========================================
+function update(dt) {
+  if (!state.running) return;
+  
+  // Нормализация dt к 60 FPS для стабильной физики
+  const normDt = Math.min(dt / 16.667, 3);
+  
+  // 1. Физика камня
+  const rock = state.rock;
+  if (rock.isJumping) {
+    rock.vy += CONFIG.GRAVITY * normDt;
+    rock.y += rock.vy * normDt;
+    if (rock.y >= groundY - rock.r) {
+      rock.y = groundY - rock.r;
+      rock.vy = 0;
+      rock.isJumping = false;
+    }
+  }
+  
+  // Вращение камня (зависит от скорости)
+  rock.angle += (state.speed * 0.06) * normDt;
+  
+  // 2. Дистанция и скорость
+  state.distanceTraveled += state.speed * normDt;
+  state.score = Math.floor(state.distanceTraveled / 10);
+  state.speed = Math.min(CONFIG.BASE_SPEED + state.score * CONFIG.SPEED_GROWTH, CONFIG.MAX_SPEED);
+  
+  // 3. Движение препятствий и спавн
+  state.lastObstacleX -= state.speed * normDt;
+  if (state.lastObstacleX <= 0) {
+    spawnObstacle();
+    state.lastObstacleX = CONFIG.OBSTACLE_MIN_GAP + Math.random() * (CONFIG.OBSTACLE_MAX_GAP - CONFIG.OBSTACLE_MIN_GAP);
+  }
+  
+  for (let i = state.obstacles.length - 1; i >= 0; i--) {
+    state.obstacles[i].x -= state.speed * normDt;
+    if (state.obstacles[i].x + state.obstacles[i].w < -50) {
+      state.obstacles.splice(i, 1);
+    }
+  }
+  
+  // 4. Параллакс
+  for (let l = 0; l < state.layers.length; l++) {
+    const layer = state.layers[l];
+    for (let obj of layer) {
+      obj.x -= state.speed * obj.speedFactor * normDt;
+      if (obj.x + obj.w < -50) {
+        obj.x = W + 50 + Math.random() * 200;
+        obj.h = obj.type === 'mountains' ? 80 + Math.random() * 120 : 
+                obj.type === 'trees' ? 40 + Math.random() * 60 : 15 + Math.random() * 25;
+      }
+    }
+  }
+  
+  // 5. Проверка столкновений (AABB с небольшим отступом для честности)
+  const pad = 4;
+  const rx = rock.x - rock.r + pad;
+  const ry = rock.y - rock.r + pad;
+  const rw = (rock.r * 2) - pad*2;
+  const rh = (rock.r * 2) - pad*2;
+  
+  for (const obs of state.obstacles) {
+    if (rx < obs.x + obs.w && rx + rw > obs.x && ry < obs.y + obs.h && ry + rh > obs.y) {
+      triggerGameOver();
+      return;
+    }
+  }
+  
+  updateHUD();
+}
+
+// ==========================================
+// 7. ОТРИСОВКА
+// ==========================================
+function draw() {
+  // Фон неба
+  const skyGrad = ctx.createLinearGradient(0, 0, 0, H);
+  skyGrad.addColorStop(0, '#0f2b21');
+  skyGrad.addColorStop(1, '#254a35');
+  ctx.fillStyle = skyGrad;
+  ctx.fillRect(0, 0, W, H);
+  
+  // Параллакс слои
+  for (let l = 0; l < state.layers.length; l++) {
+    ctx.fillStyle = state.layers[l][0]?.color || '#2d5a3d';
+    ctx.beginPath();
+    for (const obj of state.layers[l]) {
+      if (obj.type === 'mountains') {
+        ctx.moveTo(obj.x, groundY);
+        ctx.lineTo(obj.x + obj.w/2, groundY - obj.h);
+        ctx.lineTo(obj.x + obj.w, groundY);
+      } else if (obj.type === 'trees') {
+        ctx.fillRect(obj.x + obj.w*0.35, groundY - obj.h, obj.w*0.3, obj.h); // ствол
+        ctx.beginPath(); ctx.arc(obj.x + obj.w/2, groundY - obj.h - 10, obj.w/2, 0, Math.PI*2); ctx.fill(); // крона
+      } else {
+        ctx.fillRect(obj.x, groundY - obj.h, obj.w, obj.h);
+      }
+    }
+    ctx.fill();
+  }
+  
+  // Земля
+  ctx.fillStyle = '#1a3322';
+  ctx.fillRect(0, groundY, W, H - groundY);
+  ctx.strokeStyle = '#4a7c54';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, groundY); ctx.lineTo(W, groundY); ctx.stroke();
+  
+  // Препятствия
+  for (const obs of state.obstacles) {
+    ctx.save();
+    if (obs.type === 'log') {
+      ctx.fillStyle = '#5c4033';
+      ctx.beginPath(); ctx.ellipse(obs.x + obs.w/2, obs.y + obs.h/2, obs.w/2, obs.h/2, 0, 0, Math.PI*2); ctx.fill();
+      ctx.fillStyle = '#8b5a2b'; ctx.beginPath(); ctx.ellipse(obs.x + obs.w/2, obs.y + obs.h/2, obs.w/2 - 4, obs.h/2 - 4, 0, 0, Math.PI*2); ctx.fill();
+    } else if (obs.type === 'pillar') {
+      ctx.fillStyle = '#6b7c6b';
+      ctx.fillRect(obs.x, obs.y, obs.w, obs.h);
+      ctx.fillStyle = '#4a5a4a'; ctx.fillRect(obs.x + 2, obs.y + 2, obs.w - 4, obs.h - 4);
+    } else {
+      ctx.fillStyle = '#3d6b3d';
+      ctx.beginPath();
+      ctx.arc(obs.x + obs.w/2, obs.y + obs.h, obs.w/2, Math.PI, 0); ctx.fill();
+      ctx.beginPath();
+      ctx.arc(obs.x + obs.w*0.3, obs.y + obs.h*0.8, obs.w*0.25, Math.PI, 0); ctx.fill();
+    }
+    ctx.restore();
+  }
+  
+  // Камень
+  ctx.save();
+  ctx.translate(state.rock.x, state.rock.y);
+  ctx.rotate(state.rock.angle);
+  // Основная форма
+  ctx.fillStyle = '#7a8b85';
+  ctx.beginPath(); ctx.arc(0, 0, state.rock.r, 0, Math.PI*2); ctx.fill();
+  // Детали для видимости вращения
+  ctx.fillStyle = '#5a6b65';
+  ctx.beginPath(); ctx.arc(state.rock.r*0.35, 0, state.rock.r*0.4, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#9baaaa';
+  ctx.beginPath(); ctx.arc(-state.rock.r*0.4, state.rock.r*0.3, state.rock.r*0.2, 0, Math.PI*2); ctx.fill();
+  ctx.beginPath(); ctx.arc(state.rock.r*0.1, -state.rock.r*0.5, state.rock.r*0.25, 0, Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+// ==========================================
+// 8. ИГРОВОЙ ЦИКЛ
+// ==========================================
+function loop(timestamp) {
+  if (!lastTime) lastTime = timestamp;
+  const dt = timestamp - lastTime;
+  lastTime = timestamp;
+  
+  update(dt);
+  draw();
+  
+  if (state.running) {
+    animId = requestAnimationFrame(loop);
+  }
+}
+
+// ==========================================
+// 9. КОНЕЦ ИГРЫ И СБРОС
+// ==========================================
+function triggerGameOver() {
+  state.running = false;
+  state.gameOver = true;
+  
+  if (state.score > state.bestScore) {
+    state.bestScore = state.score;
+    // Сохранение лучшего результата в localStorage
+    localStorage.setItem(BEST_SCORE_KEY, state.bestScore);
+  }
+  
+  finalScoreEl.textContent = state.score;
+  finalBestEl.textContent = state.bestScore;
+  updateHUD();
+  overlay.classList.add('visible');
+}
+
+function resetGame() {
+  state.running = true;
+  state.gameOver = false;
+  state.score = 0;
+  state.speed = CONFIG.BASE_SPEED;
+  state.distanceTraveled = 0;
+  state.obstacles = [];
+  state.lastObstacleX = 0;
+  
+  state.rock.vy = 0;
+  state.rock.isJumping = false;
+  state.rock.y = groundY - state.rock.r;
+  state.rock.angle = 0;
+  
+  overlay.classList.remove('visible');
+  updateHUD();
+  
+  lastTime = 0;
+  if (animId) cancelAnimationFrame(animId);
+  animId = requestAnimationFrame(loop);
+}
+
+function updateHUD() {
+  scoreEl.textContent = state.score;
+  bestEl.textContent = state.bestScore;
+}
+
+// Запуск
+init();
+</script>
+</body>
+</html>
